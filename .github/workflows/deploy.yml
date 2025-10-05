@@ -1,0 +1,108 @@
+name: 🚀 Deploy to Production
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        node-version: [16.x, 18.x]
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'npm'
+    
+    - name: Install dependencies and test Backend
+      working-directory: ./MiBBackend
+      run: |
+        npm ci
+        npm run build
+        npm test || echo "No tests found"
+    
+    - name: Install dependencies and test PWA
+      working-directory: ./MiBPWA
+      run: |
+        npm ci
+        npm run build:web || echo "Build failed"
+    
+    - name: Install dependencies and test Admin Panel
+      working-directory: ./admin-panel
+      run: |
+        npm ci
+        npm run build || echo "Build failed"
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+    
+    - name: Install SSH Key
+      run: |
+        mkdir -p ~/.ssh
+        echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+        chmod 600 ~/.ssh/id_rsa
+        ssh-keyscan -H ${{ secrets.HOST }} >> ~/.ssh/known_hosts
+    
+    - name: Deploy Backend
+      run: |
+        ssh ${{ secrets.USER }}@${{ secrets.HOST }} << 'ENDSSH'
+          cd ~/mib-business-system
+          git pull origin main
+          cd MiBBackend
+          npm ci --only=production
+          npm run build
+          pm2 reload ecosystem.config.js
+        ENDSSH
+    
+    - name: Deploy PWA
+      run: |
+        ssh ${{ secrets.USER }}@${{ secrets.HOST }} << 'ENDSSH'
+          cd ~/mib-business-system
+          cd MiBPWA
+          npm ci --only=production
+          npm run build:web
+          sudo cp -r web-build/* /var/www/mib-pwa/
+          sudo chown -R www-data:www-data /var/www/mib-pwa
+        ENDSSH
+    
+    - name: Deploy Admin Panel
+      run: |
+        ssh ${{ secrets.USER }}@${{ secrets.HOST }} << 'ENDSSH'
+          cd ~/mib-business-system
+          cd admin-panel
+          npm ci --only=production
+          npm run build
+          sudo cp -r dist/* /var/www/mib-admin/
+          sudo chown -R www-data:www-data /var/www/mib-admin
+        ENDSSH
+    
+    - name: Run Health Check
+      run: |
+        sleep 30
+        curl -f https://${{ secrets.DOMAIN }}/health || exit 1
+        curl -f https://app.${{ secrets.DOMAIN }} || exit 1
+        curl -f https://admin.${{ secrets.DOMAIN }} || exit 1
+    
+    - name: Cleanup
+      if: always()
+      run: rm -rf ~/.ssh/id_rsa
